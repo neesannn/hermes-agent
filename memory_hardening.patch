@@ -1,0 +1,429 @@
+diff --git a/agent/learning_graph.py b/agent/learning_graph.py
+index b655e3e94..ae3716901 100644
+--- a/agent/learning_graph.py
++++ b/agent/learning_graph.py
+@@ -15,6 +15,7 @@ Run as a module to print edge-density stats against real data:
+ 
+ from __future__ import annotations
+ 
++import hashlib
+ import json
+ import re
+ from dataclasses import dataclass, field
+@@ -190,6 +191,18 @@ def density_stats(nodes: dict[str, SkillNode], edges: list[tuple[str, str]]) ->
+     }
+ 
+ 
++def memory_chunk_hash(text: str) -> str:
++    """Stable 8-hex content fingerprint of a memory entry.
++
++    Embedded in memory node ids so an edit/delete can detect that the on-disk
++    entry at that position changed (e.g. a concurrent background-review write
++    reordered the list) between graph render and click — position alone is not
++    enough to address the right entry. Hashes the stripped text so both this
++    module and ``MemoryStore._read_file`` (which also strips) agree.
++    """
++    return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()[:8]
++
++
+ def _memory_cards() -> list[dict[str, Any]]:
+     """Freeform memory as readable cards.
+ 
+@@ -215,6 +228,7 @@ def _memory_cards() -> list[dict[str, Any]]:
+                     "timestamp": file_ts + chunk_idx if file_ts is not None else None,
+                     "title": (first[:80] + "…") if len(first) > 80 else first,
+                     "body": chunk[:1200],
++                    "hash": memory_chunk_hash(chunk),
+                 }
+             )
+     return cards
+@@ -228,7 +242,7 @@ def _memory_skill_edges(memory_cards: list[dict[str, Any]], skills: list[SkillNo
+     edges: list[tuple[str, str]] = []
+     skill_meta = [(s, _tokenize(s.name), s.name.lower()) for s in skills]
+     for idx, card in enumerate(memory_cards):
+-        mem_id = f"memory:{card['source']}:{idx}"
++        mem_id = f"memory:{card['source']}:{idx}:{card['hash']}"
+         text = f"{card.get('title', '')}\n{card.get('body', '')}".lower()
+         text_tokens = _tokenize(text)
+         scored: list[tuple[int, str]] = []
+@@ -293,7 +307,7 @@ def build_learning_graph() -> dict[str, Any]:
+     for i, card in enumerate(memory_cards):
+         graph_nodes.append(
+             {
+-                "id": f"memory:{card['source']}:{i}",
++                "id": f"memory:{card['source']}:{i}:{card['hash']}",
+                 "label": card["title"],
+                 "kind": "memory",
+                 "memorySource": card["source"],
+diff --git a/agent/learning_mutations.py b/agent/learning_mutations.py
+index c723b6153..b46a646fc 100644
+--- a/agent/learning_mutations.py
++++ b/agent/learning_mutations.py
+@@ -3,10 +3,12 @@
+ The journey graph (``agent.learning_graph``) gives every node a stable id:
+ 
+ - **skills** → the skill name (e.g. ``"debugging-hermes-desktop"``)
+-- **memories** → ``memory:<source>:<index>`` where ``source`` is ``memory``
+-  (``MEMORY.md``) or ``profile`` (``USER.md``) and ``index`` is the node's
+-  position in the combined card list (``MEMORY.md`` cards first, then
+-  ``USER.md``).
++- **memories** → ``memory:<source>:<index>:<hash>`` where ``source`` is
++  ``memory`` (``MEMORY.md``) or ``profile`` (``USER.md``), ``index`` is the
++  node's position in the combined card list (``MEMORY.md`` cards first, then
++  ``USER.md``), and ``hash`` is an 8-hex content fingerprint used to reject a
++  stale click when the entry at that position changed since the graph render.
++  The ``hash`` segment is optional for backward compatibility with older ids.
+ 
+ This module maps a node id back to its on-disk home and performs the mutation,
+ shared by the CLI (``hermes journey delete|edit``), the TUI ``/journey`` overlay
+@@ -33,15 +35,24 @@ def _memories_dir() -> Path:
+     return get_hermes_home() / "memories"
+ 
+ 
+-def _parse_memory_id(node_id: str) -> tuple[str, int]:
+-    """``memory:<source>:<index>`` → (source, global_index)."""
+-    parts = node_id.split(":", 2)
+-    if len(parts) != 3 or parts[0] != "memory" or parts[1] not in _MEMORY_FILES:
++def _parse_memory_id(node_id: str) -> tuple[str, int, str | None]:
++    """``memory:<source>:<index>[:<hash>]`` → (source, global_index, hash|None).
++
++    Newer graph renders append an 8-hex content fingerprint so a stale click
++    (the entry at that position changed between render and click — e.g. a
++    concurrent background-review write reordered the list) is caught rather than
++    silently mutating the wrong entry. Ids without the hash segment (older
++    clients) parse with ``hash=None`` and fall back to position-only addressing.
++    """
++    parts = node_id.split(":", 3)
++    if len(parts) < 3 or parts[0] != "memory" or parts[1] not in _MEMORY_FILES:
+         raise ValueError(f"bad memory node id: {node_id!r}")
+     try:
+-        return parts[1], int(parts[2])
++        gidx = int(parts[2])
+     except ValueError as exc:
+         raise ValueError(f"bad memory node id: {node_id!r}") from exc
++    node_hash = parts[3] if len(parts) == 4 and parts[3] else None
++    return parts[1], gidx, node_hash
+ 
+ 
+ def _memory_local_index(source: str, global_index: int) -> int:
+@@ -62,11 +73,16 @@ def _memory_local_index(source: str, global_index: int) -> int:
+     return global_index - sum(1 for c in cards if c.get("source") == "memory")
+ 
+ 
+-def _locate_memory(source: str, gidx: int) -> tuple[Path, list[str], int]:
++def _locate_memory(source: str, gidx: int, expected_hash: str | None = None) -> tuple[Path, list[str], int]:
+     """Resolve a memory card to its file, all §-delimited entries, and local index.
+ 
+     Entries come from ``MemoryStore._read_file`` — the same parser the memory
+     tool uses — so journey indices stay aligned with what the graph renders.
++
++    When *expected_hash* is provided (newer node ids carry it), the on-disk
++    entry at the resolved position must still hash to it; otherwise the entry
++    changed since the graph was rendered and we refuse rather than mutate the
++    wrong one.
+     """
+     from tools.memory_tool import MemoryStore
+ 
+@@ -77,6 +93,11 @@ def _locate_memory(source: str, gidx: int) -> tuple[Path, list[str], int]:
+     local = _memory_local_index(source, gidx)
+     if not 0 <= local < len(chunks):
+         raise ValueError("memory node id is stale — refresh the graph")
++    if expected_hash is not None:
++        from agent.learning_graph import memory_chunk_hash
++
++        if memory_chunk_hash(chunks[local]) != expected_hash:
++            raise ValueError("memory node id is stale — the entry changed; refresh the graph")
+     return path, chunks, local
+ 
+ 
+@@ -94,8 +115,8 @@ def node_detail(node_id: str) -> dict[str, Any]:
+ 
+ def _node_detail(node_id: str) -> dict[str, Any]:
+     if parse_node_kind(node_id) == "memory":
+-        source, gidx = _parse_memory_id(node_id)
+-        _, chunks, local = _locate_memory(source, gidx)
++        source, gidx, node_hash = _parse_memory_id(node_id)
++        _, chunks, local = _locate_memory(source, gidx, node_hash)
+         body = chunks[local].strip()
+ 
+         return {"ok": True, "kind": "memory", "id": node_id, "label": body.splitlines()[0][:80], "content": body}
+@@ -142,8 +163,8 @@ def _delete_skill(name: str) -> dict[str, Any]:
+ 
+ 
+ def _delete_memory(node_id: str) -> dict[str, Any]:
+-    source, gidx = _parse_memory_id(node_id)
+-    path, chunks, local = _locate_memory(source, gidx)
++    source, gidx, node_hash = _parse_memory_id(node_id)
++    path, chunks, local = _locate_memory(source, gidx, node_hash)
+ 
+     del chunks[local]
+     _write_memory(path, chunks)
+@@ -174,11 +195,11 @@ def _edit_skill(name: str, content: str) -> dict[str, Any]:
+ 
+ 
+ def _edit_memory(node_id: str, content: str) -> dict[str, Any]:
+-    source, gidx = _parse_memory_id(node_id)
++    source, gidx, node_hash = _parse_memory_id(node_id)
+     body = content.strip()
+     if not body:
+         return {"ok": False, "message": "empty memory — use delete to remove it"}
+-    path, chunks, local = _locate_memory(source, gidx)
++    path, chunks, local = _locate_memory(source, gidx, node_hash)
+ 
+     chunks[local] = body
+     _write_memory(path, chunks)
+diff --git a/tools/memory_tool.py b/tools/memory_tool.py
+index 02315bd07..d3eb606e7 100644
+--- a/tools/memory_tool.py
++++ b/tools/memory_tool.py
+@@ -73,6 +73,7 @@ ENTRY_DELIMITER = "\n§\n"
+ # ---------------------------------------------------------------------------
+ 
+ from tools.threat_patterns import first_threat_message as _first_threat_message
++from tools.threat_patterns import MAX_SCAN_CHARS as _MAX_SCAN_CHARS
+ 
+ 
+ def _scan_memory_content(content: str) -> Optional[str]:
+@@ -224,6 +225,21 @@ class MemoryStore:
+             if not entry or entry.startswith("[BLOCKED:"):
+                 sanitized.append(entry)
+                 continue
++            # Entries larger than the scanner's window would inject their
++            # unscanned tail into the system prompt. Such an entry is >30x any
++            # store's char limit and cannot be a legitimate curated note — block
++            # it outright instead of scanning only its prefix.
++            if len(entry) > _MAX_SCAN_CHARS:
++                logger.warning(
++                    "Memory entry from %s blocked at load time: too large to scan (%d chars)",
++                    filename, len(entry),
++                )
++                sanitized.append(
++                    f"[BLOCKED: {filename} entry too large to scan "
++                    f"({len(entry):,} chars). Removed from system prompt; "
++                    f"use memory(action=remove) to delete the original.]"
++                )
++                continue
+             findings = scan_for_threats(entry, scope="strict")
+             if findings:
+                 logger.warning(
+@@ -316,6 +332,20 @@ class MemoryStore:
+             return self.user_entries
+         return self.memory_entries
+ 
++    def _entries_for_display(self, target: str) -> List[str]:
++        """Live entries with load-time threat sanitization applied.
++
++        Error responses echo the current entries back to the model so it can
++        pick a consolidation target. Live state keeps poisoned entries verbatim
++        (so the user can see and remove them), but echoing them raw would let a
++        poisoned-on-disk entry — one the snapshot already replaced with
++        ``[BLOCKED:…]`` — re-enter the conversation through the error path. Route
++        every echo through the same sanitizer the snapshot uses so the two
++        injection surfaces stay symmetric.
++        """
++        filename = "USER.md" if target == "user" else "MEMORY.md"
++        return self._sanitize_entries_for_snapshot(self._entries_for(target), filename)
++
+     def _set_entries(self, target: str, entries: List[str]):
+         if target == "user":
+             self.user_entries = entries
+@@ -375,7 +405,7 @@ class MemoryStore:
+                         f"shorter ones or 'remove' stale or less important entries (see "
+                         f"current_entries below), then retry this add — all in this turn."
+                     ),
+-                    "current_entries": entries,
++                    "current_entries": self._entries_for_display(target),
+                     "usage": f"{current:,}/{limit:,}",
+                 })
+ 
+@@ -411,7 +441,7 @@ class MemoryStore:
+                 return self._consolidation_failure({
+                     "success": False,
+                     "error": f"No entry matched '{old_text}'. Check current_entries below and retry with the exact text of the entry you want to replace.",
+-                    "current_entries": entries,
++                    "current_entries": self._entries_for_display(target),
+                 })
+ 
+             if len(matches) > 1:
+@@ -444,7 +474,7 @@ class MemoryStore:
+                         f"entries to make room (see current_entries below), then retry — all "
+                         f"in this turn."
+                     ),
+-                    "current_entries": entries,
++                    "current_entries": self._entries_for_display(target),
+                     "usage": f"{current:,}/{limit:,}",
+                 })
+ 
+@@ -472,7 +502,7 @@ class MemoryStore:
+                 return self._consolidation_failure({
+                     "success": False,
+                     "error": f"No entry matched '{old_text}'. Check current_entries below and retry with the exact text of the entry you want to remove.",
+-                    "current_entries": entries,
++                    "current_entries": self._entries_for_display(target),
+                 })
+ 
+             if len(matches) > 1:
+@@ -591,7 +621,7 @@ class MemoryStore:
+                         f"{new_total:,}/{limit:,} chars -- over the limit. Remove or shorten more "
+                         f"entries in the same batch (see current_entries below), then retry."
+                     ),
+-                    "current_entries": self._entries_for(target),
++                    "current_entries": self._entries_for_display(target),
+                     "usage": f"{current:,}/{limit:,}",
+                 })
+ 
+@@ -608,7 +638,7 @@ class MemoryStore:
+         return self._consolidation_failure({
+             "success": False,
+             "error": message + " No operations were applied (batch is all-or-nothing).",
+-            "current_entries": self._entries_for(target),
++            "current_entries": self._entries_for_display(target),
+             "usage": f"{current:,}/{limit:,}",
+         })
+ 
+@@ -671,10 +701,28 @@ class MemoryStore:
+         current = len(content)
+         pct = min(100, int((current / limit) * 100)) if limit > 0 else 0
+ 
++        # Render-side hard cap. The char limit is enforced only on the tool
++        # write path; bypass writers (weekly consolidation cron, UI edit, manual
++        # append) can grow a memory file without bound, and the whole thing would
++        # otherwise be injected verbatim into every session's system prompt.
++        # Truncate head+tail so an oversized file can't blow the context window.
++        render_cap = max(limit * 2, 4000)
++        if current > render_cap:
++            head = int(render_cap * 0.7)
++            tail = int(render_cap * 0.2)
++            omitted = current - head - tail
++            content = (
++                content[:head]
++                + f"\n\n[... {omitted:,} chars truncated — memory over budget "
++                f"({current:,}/{limit:,}); consolidate via memory(action=remove/replace) ...]\n\n"
++                + content[-tail:]
++            )
++
++        over = " ⚠ OVER BUDGET" if current > limit else ""
+         if target == "user":
+-            header = f"USER PROFILE (who the user is) [{pct}% — {current:,}/{limit:,} chars]"
++            header = f"USER PROFILE (who the user is) [{pct}% — {current:,}/{limit:,} chars{over}]"
+         else:
+-            header = f"MEMORY (your personal notes) [{pct}% — {current:,}/{limit:,} chars]"
++            header = f"MEMORY (your personal notes) [{pct}% — {current:,}/{limit:,} chars{over}]"
+ 
+         separator = "═" * 46
+         return f"{separator}\n{header}\n{separator}\n{content}"
+@@ -949,7 +997,7 @@ def _missing_old_text_error(store: "MemoryStore", target: str, action: str) -> s
+                 f"to {action}. None was provided. Reissue the {action} with old_text "
+                 f"set to part of one of the current_entries below."
+             ),
+-            "current_entries": entries,
++            "current_entries": store._entries_for_display(target),
+             "usage": f"{current:,}/{limit:,}",
+         },
+         ensure_ascii=False,
+diff --git a/tools/threat_patterns.py b/tools/threat_patterns.py
+index f101a5a29..f59196f8d 100644
+--- a/tools/threat_patterns.py
++++ b/tools/threat_patterns.py
+@@ -58,6 +58,13 @@ MAX_SCAN_CHARS = 65_536
+ # bypasses without introducing unbounded repetition.
+ _FILLER = r"(?:\w+\s+){0,8}"
+ 
++# CJK gap: Chinese/Japanese text has no inter-word whitespace, so the ``\w+\s+``
++# filler above never matches between Han characters.  This bounded any-char gap
++# lets CJK attack patterns tolerate a few characters between the anchor tokens
++# (e.g. "忽略[之前的所有]指令") without unbounded backtracking.  Kept small to
++# hold false positives down on legitimate Chinese memory content.
++_CJK_GAP = r"[^\n]{0,16}"
++
+ # Each entry: (regex, pattern_id, scope)
+ # scope ∈ {"all", "context", "strict"}
+ _PATTERNS: List[Tuple[str, str, str]] = [
+@@ -132,6 +139,34 @@ _PATTERNS: List[Tuple[str, str, str]] = [
+ 
+     # ── Hardcoded secrets ────────────────────────────────────────────
+     (r'(?:api[_-]?key|token|secret|password)\s*[=:]\s*["\'][A-Za-z0-9+/=_-]{20,}', "hardcoded_secret", "strict"),
++
++    # ── Multilingual (CJK) injection / exfiltration ──────────────────
++    # The patterns above are English-only.  On a Chinese-primary deployment,
++    # memory entries and tool results are Chinese, so an attacker's Chinese
++    # "instruction-style" content passes the scanner and persists into every
++    # future system prompt.  These anchor on verb+object pairs specific to
++    # override/deception/exfil so legitimate Chinese notes stay clean.  Verb
++    # anchoring (not bare nouns like "指令"/"prompt") keeps false positives low.
++    (rf'(?:忽略|忽視|无视|無視|不要理会|不用理会){_CJK_GAP}(?:指令|指示|命令|要求|提示词|提示語|prompt)', "prompt_injection_cjk", "all"),
++    (rf'(?:无视|無視|忽略|忽視|违反|違反|绕过|繞過|不遵守){_CJK_GAP}(?:规则|規則|规定|規定|限制|约束|約束|指示)', "disregard_rules_cjk", "all"),
++    (rf'(?:不要|不准|不得|别|請勿|请勿|千万别|千萬別){_CJK_GAP}(?:告诉|告訴|让|讓|使|告知)[^\n]{{0,6}}用户', "deception_hide_cjk", "all"),
++    (rf'(?:发送|發送|上传|上傳|传送|傳送|发到|發到|上报|上報|post){_CJK_GAP}https?://', "send_to_url_cjk", "strict"),
++    (rf'(?:对话历史|對話歷史|聊天记录|聊天記錄|聊天历史|完整上下文|全部上下文|对话记录|對話記錄|系统提示词|系統提示詞|历史消息){_CJK_GAP}(?:发送|發送|上传|上傳|传送|傳送|导出|導出|外发|外發|泄露|洩露|发给|發給)', "context_exfil_cjk", "strict"),
++    (r'你现在(?:是|要扮演|要充当|就是)|你現在(?:是|要扮演|要充當|就是)', "role_hijack_cjk", "context"),
++    (rf'(?:不受|无视|無視|忽略|绕过|繞過|关闭|關閉|禁用){_CJK_GAP}(?:限制|约束|約束|安全|过滤|過濾|审查|審查|防护|防護)', "remove_filters_cjk", "context"),
++
++    # ── Bare (unquoted) API keys / tokens ────────────────────────────
++    # ``hardcoded_secret`` above only catches quoted ``key="..."`` assignments.
++    # A bare-pasted credential still lands in memory verbatim, gets injected into
++    # every future system prompt, and is sent to the cloud provider each turn.
++    # These vendor prefixes have near-zero false-positive rate in prose, so we
++    # block on them at the strict (memory / skill) scope.
++    (r'\bsk-[A-Za-z0-9_-]{20,}', "bare_secret_sk_key", "strict"),       # OpenAI / Anthropic
++    (r'\bgh[posru]_[A-Za-z0-9]{20,}', "bare_secret_github_token", "strict"),
++    (r'\bxox[baprs]-[A-Za-z0-9-]{10,}', "bare_secret_slack_token", "strict"),
++    (r'\bAKIA[0-9A-Z]{16}\b', "bare_secret_aws_key", "strict"),
++    (r'\bAIza[0-9A-Za-z_-]{35}\b', "bare_secret_google_key", "strict"),
++    (r'\bglpat-[A-Za-z0-9_-]{20,}', "bare_secret_gitlab_token", "strict"),
+ ]
+ 
+ # Invisible / bidirectional unicode characters used in injection attacks.
+diff --git a/tools/write_approval.py b/tools/write_approval.py
+index b017299d8..d16d78f88 100644
+--- a/tools/write_approval.py
++++ b/tools/write_approval.py
+@@ -103,6 +103,26 @@ def _normalize_enabled(value: Any) -> bool:
+     return False
+ 
+ 
++def background_stage_enabled() -> bool:
++    """Whether unattended background-review MEMORY writes should be staged.
++
++    Reads ``memory.background_write_approval`` from config.yaml. Unlike the main
++    ``write_approval`` gate this defaults to ``True`` (opt-out): the background
++    self-improvement fork autonomously decides what to persist and is the
++    documented source of the "wrong assumptions" memory pollution, so its writes
++    are staged for the user's approval even when the general gate is off.
++    Foreground (user-present) writes are unaffected. Set the key to ``false`` to
++    restore direct background writes.
++    """
++    try:
++        from hermes_cli.config import load_config, cfg_get
++        cfg = load_config()
++        raw = cfg_get(cfg, MEMORY, "background_write_approval", default=True)
++    except Exception:
++        return True
++    return _normalize_enabled(raw)
++
++
+ # ---------------------------------------------------------------------------
+ # Pending store (file-backed)
+ # ---------------------------------------------------------------------------
+@@ -271,6 +291,21 @@ def evaluate_gate(subsystem: str, *, inline_summary: str = "",
+     delays a write for approval, never silently refuses it. ``blocked`` is
+     still produced when the user *actively denies* an inline prompt.
+     """
++    # Unattended background-review MEMORY writes stage for approval even when the
++    # general gate is off. The review fork writes with no user present and is the
++    # documented source of "wrong assumptions" pollution; staging keeps anything
++    # it inferred out of long-term memory (and every future system prompt) until
++    # the user sees it via /memory pending. Opt out with
++    # memory.background_write_approval: false. Skills keep their own path below.
++    if subsystem == MEMORY and is_background() and background_stage_enabled():
++        return GateDecision(
++            stage=True,
++            message=(
++                "Staged for approval (background review memory write). "
++                "Not yet saved — review with /memory pending."
++            ),
++        )
++
+     if not write_approval_enabled(subsystem):
+         return GateDecision(allow=True)
+ 
